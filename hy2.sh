@@ -193,17 +193,49 @@ restart_and_check_service() {
 
 read_config_values() {
     local raw_listen=""
-    raw_listen=$(awk '
-        /^listen:[[:space:]]*/ {
-            sub(/^listen:[[:space:]]*/, "", $0)
-            sub(/[[:space:]]*#.*/, "", $0)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
-            gsub(/^["'\'']|["'\'']$/, "", $0)
-            sub(/^:/, "", $0)
-            print $0
-            exit
+    local parsed_line=""
+
+    parsed_line=$(awk '
+        function clean_val(s) {
+            sub(/[[:space:]]*#.*/, "", s)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+            gsub(/^["'\'']|["'\'']$/, "", s)
+            return s
         }
-    ' "$CONFIG_FILE" 2>/dev/null || true)
+        /^listen:[[:space:]]*/ {
+            val = $0
+            sub(/^listen:[[:space:]]*/, "", val)
+            listen = clean_val(val)
+            sub(/^:/, "", listen)
+        }
+        /^[[:space:]]*password:[[:space:]]*/ {
+            val = $0
+            sub(/^[[:space:]]*password:[[:space:]]*/, "", val)
+            pass = clean_val(val)
+        }
+        /^bandwidth:/ {
+            in_bw = 1
+            next
+        }
+        in_bw && /^[^[:space:]]/ {
+            in_bw = 0
+        }
+        in_bw && /^[[:space:]]*up:[[:space:]]*/ {
+            val = $0
+            sub(/^[[:space:]]*up:[[:space:]]*/, "", val)
+            up = clean_val(val)
+        }
+        in_bw && /^[[:space:]]*down:[[:space:]]*/ {
+            val = $0
+            sub(/^[[:space:]]*down:[[:space:]]*/, "", val)
+            down = clean_val(val)
+        }
+        END {
+            printf "%s\t%s\t%s\t%s\n", listen, pass, up, down
+        }
+    ' "$CONFIG_FILE" 2>/dev/null || printf '\t\t\t\n')
+
+    IFS=$'\t' read -r raw_listen CFG_PASS CFG_UP CFG_DOWN <<< "$parsed_line"
 
     CFG_LISTEN="$raw_listen"
     if [[ "$raw_listen" == *-* ]]; then
@@ -213,51 +245,14 @@ read_config_values() {
         CFG_PORT="$raw_listen"
         CFG_HOP_RANGE="无（未配置端口跳跃）"
     fi
-
-    CFG_PASS=$(awk '
-        /^[[:space:]]*password:[[:space:]]*/ {
-            sub(/^[[:space:]]*password:[[:space:]]*/, "", $0)
-            sub(/[[:space:]]*#.*/, "", $0)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
-            gsub(/^["'\'']|["'\'']$/, "", $0)
-            print $0
-            exit
-        }
-    ' "$CONFIG_FILE" 2>/dev/null || true)
-
-    CFG_UP=$(awk '
-        /^bandwidth:/ { in_bw=1; next }
-        in_bw && /^[^[:space:]]/ { in_bw=0 }
-        in_bw && /^[[:space:]]*up:[[:space:]]*/ {
-            sub(/^[[:space:]]*up:[[:space:]]*/, "", $0)
-            sub(/[[:space:]]*#.*/, "", $0)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
-            gsub(/^["'\'']|["'\'']$/, "", $0)
-            print $0
-            exit
-        }
-    ' "$CONFIG_FILE" 2>/dev/null || true)
-
-    CFG_DOWN=$(awk '
-        /^bandwidth:/ { in_bw=1; next }
-        in_bw && /^[^[:space:]]/ { in_bw=0 }
-        in_bw && /^[[:space:]]*down:[[:space:]]*/ {
-            sub(/^[[:space:]]*down:[[:space:]]*/, "", $0)
-            sub(/[[:space:]]*#.*/, "", $0)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
-            gsub(/^["'\'']|["'\'']$/, "", $0)
-            print $0
-            exit
-        }
-    ' "$CONFIG_FILE" 2>/dev/null || true)
 }
 
 get_ipv4() {
     local ip=""
     if command -v curl >/dev/null 2>&1; then
-        ip=$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)
+        ip=$(curl -4 -fsS --max-time 3 https://api.ipify.org 2>/dev/null || true)
     elif command -v wget >/dev/null 2>&1; then
-        ip=$(wget -4 -qO- -T 5 https://api.ipify.org 2>/dev/null || true)
+        ip=$(wget -4 -qO- -T 3 https://api.ipify.org 2>/dev/null || true)
     fi
     if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
         printf '%s' "$ip"
@@ -267,9 +262,9 @@ get_ipv4() {
 get_ipv6() {
     local ip=""
     if command -v curl >/dev/null 2>&1; then
-        ip=$(curl -6 -fsS --max-time 5 https://api6.ipify.org 2>/dev/null || true)
+        ip=$(curl -6 -fsS --max-time 3 https://api6.ipify.org 2>/dev/null || true)
     elif command -v wget >/dev/null 2>&1; then
-        ip=$(wget -6 -qO- -T 5 https://api6.ipify.org 2>/dev/null || true)
+        ip=$(wget -6 -qO- -T 3 https://api6.ipify.org 2>/dev/null || true)
     fi
     if [[ "$ip" == *:* && "$ip" != *[!0-9a-fA-F:]* ]]; then
         printf '%s' "$ip"
@@ -294,11 +289,23 @@ print_parsed_summary_and_urls() {
     read_config_values
     local server_ipv4=""
     local server_ipv6=""
+    local ipv4_tmp=""
+    local ipv6_tmp=""
     local cert_sha256=""
     local url_count=0
 
-    server_ipv4=$(get_ipv4 || true)
-    server_ipv6=$(get_ipv6 || true)
+    ipv4_tmp=$(mktemp)
+    ipv6_tmp=$(mktemp)
+    get_ipv4 >"$ipv4_tmp" &
+    local pid4=$!
+    get_ipv6 >"$ipv6_tmp" &
+    local pid6=$!
+    wait "$pid4" 2>/dev/null || true
+    wait "$pid6" 2>/dev/null || true
+    server_ipv4=$(cat "$ipv4_tmp" 2>/dev/null || true)
+    server_ipv6=$(cat "$ipv6_tmp" 2>/dev/null || true)
+    rm -f "$ipv4_tmp" "$ipv6_tmp"
+
     if [ -f "$CERT_FILE" ] && command -v openssl >/dev/null 2>&1; then
         cert_sha256=$(openssl x509 -in "$CERT_FILE" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')
     fi
